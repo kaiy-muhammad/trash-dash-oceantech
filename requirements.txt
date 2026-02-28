@@ -4,3 +4,5 @@ numpy>=1.26
 matplotlib>=3.9
 seaborn>=0.13
 Pillow>=10.3
+requests>=2.31
+python-dotenv>=1.0

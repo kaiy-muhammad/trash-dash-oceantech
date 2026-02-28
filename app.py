@@ -4,11 +4,17 @@ Streamlit front-end for detecting and measuring plastic debris in drone imagery.
 """
 
 import io
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
 
 import matplotlib.pyplot as plt
+import requests
 import numpy as np
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from model import detect_plastic
 
@@ -22,7 +28,8 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title("Marine Debris Quantification")
+st.title("TRASH DASH")
+st.header("Marine Debris Quantification")
 st.caption("Upload a drone image to detect and quantify marine plastic debris.")
 
 # ---------------------------------------------------------------------------
@@ -60,14 +67,24 @@ with st.sidebar:
         help="Average mass of plastic per unit area — used to estimate total mass.",
     )
 
+    st.header("Model")
+    chunk_size = st.number_input(
+        "Tile size (px)",
+        min_value=200,
+        max_value=4000,
+        value=1000,
+        step=100,
+        help="Image is split into square tiles of this size before sending to the API.",
+    )
+
     st.header("Visualisation")
     grid_size = st.slider(
-        "Heatmap grid cell size (px)",
-        min_value=10,
-        max_value=100,
-        value=30,
-        step=5,
-        help="Smaller = finer density grid; larger = smoother heatmap.",
+        "Heatmap row height (px)",
+        min_value=20,
+        max_value=500,
+        value=100,
+        step=10,
+        help="Height of each full-width density band. Smaller = more rows; larger = broader zones.",
     )
     overlay_alpha = st.slider(
         "Overlay opacity",
@@ -98,40 +115,37 @@ def load_image(file_obj) -> np.ndarray:
     return np.asarray(image)
 
 
-def density_grid(mask: np.ndarray, cell: int) -> np.ndarray:
+def density_grid(mask: np.ndarray, row_height: int) -> np.ndarray:
     """
-    Return a 2-D array of plastic density values, one per grid cell.
-    Each value is the fraction of pixels in that cell that are plastic (0–1).
+    Return a 1-D array of plastic density values, one per full-width horizontal strip.
+    Each value is the fraction of pixels in that strip that are plastic (0–1).
     """
-    h, w = mask.shape
-    rows, cols = h // cell, w // cell
-    grid = np.zeros((rows, cols), dtype=np.float32)
+    h = mask.shape[0]
+    rows = max(1, h // row_height)
+    grid = np.zeros(rows, dtype=np.float32)
     for r in range(rows):
-        for c in range(cols):
-            patch = mask[r * cell : (r + 1) * cell, c * cell : (c + 1) * cell]
-            grid[r, c] = patch.mean()
+        grid[r] = mask[r * row_height : (r + 1) * row_height, :].mean()
     return grid
 
 
 def build_overlay(
-    image: np.ndarray, mask: np.ndarray, cell: int, alpha: float
+    image: np.ndarray, mask: np.ndarray, row_height: int, alpha: float
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Blend a YlOrRd density heatmap onto the original image.
+    Blend a YlOrRd density heatmap onto the original image as full-width
+    horizontal bands — one colour per strip so viewers can identify which
+    zone of the beach/island to prioritise.
 
     Returns:
         overlay:  RGB uint8 image with heatmap blended in
-        grid:     raw density grid (for downstream use)
+        grid:     raw 1-D density array (one value per strip)
     """
     h, w = image.shape[:2]
-    grid = density_grid(mask, cell)
+    grid = density_grid(mask, row_height)
 
-    # Map every pixel to its grid cell using index arithmetic.
-    # Clamping handles the partial cells at the right/bottom edges, ensuring
-    # density_full is always exactly (h, w) regardless of divisibility.
-    row_idx = np.minimum(np.arange(h) // cell, grid.shape[0] - 1)
-    col_idx = np.minimum(np.arange(w) // cell, grid.shape[1] - 1)
-    density_full = grid[np.ix_(row_idx, col_idx)]
+    # Map every row to its strip's density value; broadcast across all columns.
+    row_idx = np.minimum(np.arange(h) // row_height, len(grid) - 1)
+    density_full = np.tile(grid[row_idx, np.newaxis], (1, w))   # (h, w)
 
     # Normalise to [0, 1] for the colormap
     max_val = density_full.max()
@@ -173,13 +187,97 @@ if not run:
     st.image(preview, caption="Uploaded image — ready for analysis.", use_container_width=True)
     st.stop()
 
+_API_KEY = os.environ["ROBOFLOW_API_KEY"]
+
 # --- Run analysis -----------------------------------------------------------
 
 uploaded_file.seek(0)
 image = load_image(uploaded_file)
 
-with st.spinner("Detecting plastic…"):
-    mask = detect_plastic(image)
+# --- Live results placeholder -----------------------------------------------
+
+st.subheader("Results")
+metrics_placeholder = st.empty()
+
+
+def render_metrics(area_cm2, mass_g, plastic_px=None):
+    a_m2 = area_cm2 / 10_000
+    m_kg = mass_g / 1_000
+    with metrics_placeholder.container():
+        col1, col2 = st.columns(2)
+        col1.metric("Plastic area", f"{a_m2:,.2f} m²")
+        col2.metric("Estimated mass", f"{m_kg:,.3f} kg")
+        if plastic_px is not None:
+            st.caption(
+                f"GSD: {gsd} cm/px · Altitude: {altitude} m · "
+                f"Surface density: {weight_per_cm2} g/cm² · "
+                f"Plastic pixels: {plastic_px:,}"
+            )
+
+
+render_metrics(0, 0)
+
+# --- Live tile display — cap resolution so updates are fast over the websocket
+
+_LIVE_MAX = 1200
+_live_pil = Image.fromarray(image)
+_live_scale = min(1.0, _LIVE_MAX / max(_live_pil.width, _live_pil.height))
+_live_w = int(_live_pil.width * _live_scale)
+_live_h = int(_live_pil.height * _live_scale)
+_draw = ImageDraw.Draw(_live_pil)
+
+tile_display = st.empty()
+tile_display.image(
+    _live_pil.resize((_live_w, _live_h)),
+    caption="Scanning tiles…",
+    use_container_width=True,
+)
+progress_bar = st.progress(0, text="Processing tiles…")
+
+_running_area_cm2 = [0.0]
+
+
+def _on_tile(x0, y0, x1, y1, preds):
+    # Accumulate area from bbox dimensions (width × height in original px space)
+    for pred in preds:
+        _running_area_cm2[0] += pred["width"] * pred["height"] * (gsd ** 2)
+    render_metrics(_running_area_cm2[0], _running_area_cm2[0] * weight_per_cm2)
+
+    # Shade the processed tile so unscanned regions stay visually distinct
+    _draw.rectangle([x0, y0, x1 - 1, y1 - 1], outline=(255, 255, 255), width=6)
+    for pred in preds:
+        bx, by = pred["x"], pred["y"]
+        bw, bh = pred["width"], pred["height"]
+        _draw.rectangle(
+            [bx - bw / 2, by - bh / 2, bx + bw / 2, by + bh / 2],
+            outline=(255, 50, 50),
+            width=3,
+        )
+    tile_display.image(
+        _live_pil.resize((_live_w, _live_h)),
+        caption="Scanning tiles…",
+        use_container_width=True,
+    )
+
+
+try:
+    mask = detect_plastic(
+        image,
+        _API_KEY,
+        chunk_size=int(chunk_size),
+        progress_callback=lambda p: progress_bar.progress(
+            p, text=f"Processing tiles… {p:.0%}"
+        ),
+        tile_callback=_on_tile,
+    )
+except requests.HTTPError as e:
+    progress_bar.empty()
+    tile_display.empty()
+    st.error(f"API error ({e})")
+    st.stop()
+
+progress_bar.empty()
+tile_display.empty()
 
 # Pixel → real-world conversions
 pixel_area_cm2 = gsd**2                          # cm² per pixel
@@ -190,25 +288,10 @@ mass_g = area_cm2 * weight_per_cm2
 mass_kg = mass_g / 1_000
 
 # Build heatmap overlay
-overlay, grid = build_overlay(image, mask, cell=grid_size, alpha=overlay_alpha)
+overlay, grid = build_overlay(image, mask, row_height=grid_size, alpha=overlay_alpha)
 
-# ---------------------------------------------------------------------------
-# Results — metrics
-# ---------------------------------------------------------------------------
-
-st.subheader("Results")
-
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Plastic area", f"{area_cm2:,.0f} cm²")
-col2.metric("Plastic area", f"{area_m2:,.2f} m²")
-col3.metric("Estimated mass", f"{mass_g:,.0f} g")
-col4.metric("Estimated mass", f"{mass_kg:,.3f} kg")
-
-st.caption(
-    f"GSD: {gsd} cm/px · Altitude: {altitude} m · "
-    f"Surface density: {weight_per_cm2} g/cm² · "
-    f"Plastic pixels: {plastic_pixels:,}"
-)
+# Final authoritative metrics from the mask (replaces the live running total)
+render_metrics(area_cm2, mass_g, plastic_px=plastic_pixels)
 
 # ---------------------------------------------------------------------------
 # Heatmap overlay

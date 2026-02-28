@@ -1,0 +1,11 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.pt
+chunks_out/
+# ex_photos/
+*.png
+*.jpg
+!ex_photos/*.jpg
+.DS_Store
